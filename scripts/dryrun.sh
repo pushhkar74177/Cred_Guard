@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Timed rehearsal of the two-terminal live demo (DEMO.md, Option B).
+# Timed rehearsal of the two-terminal live demo (Documents/03_Presentation_Guide.md, live part).
 #
 # It plays both terminals for you: Terminal 1 (lab + agent) runs in the
 # background writing alerts to a log; Terminal 2 (attacker) fires each step.
@@ -21,7 +21,7 @@ hr(){ printf '%s\n' "-----------------------------------------------------------
 cleanup(){
   for p in cg imds app; do [ -f "$RUN/$p.pid" ] && kill "$(cat "$RUN/$p.pid")" 2>/dev/null; done
   ip addr del 169.254.169.254/32 dev lo 2>/dev/null
-  rm -f "$RUN"/*.pid /usr/bin/aws 2>/dev/null
+  rm -f "$RUN"/*.pid 2>/dev/null
 }
 trap cleanup EXIT
 [ "$(id -u)" -eq 0 ] || { echo "run with sudo"; exit 1; }
@@ -40,7 +40,7 @@ wait_for_alert(){
 
 start_agent(){   # $1 = extra flags (e.g. --enforce)
   : >"$CG_LOG"
-  stdbuf -oL "$HERE/build/credguard" $1 >"$CG_LOG" 2>"$RUN/cg.err" & echo $! >"$RUN/cg.pid"
+  stdbuf -oL "$HERE/build/credguard" --config "$HERE/config/lab.conf" $1 >"$CG_LOG" 2>"$RUN/cg.err" & echo $! >"$RUN/cg.pid"
   sleep 1.5
 }
 
@@ -90,12 +90,11 @@ g "T1 shows:"; tail -n +$((B+1)) "$CG_LOG" | sed 's/^/   /'
 y "step time ~$(( $(date +%s) - S ))s   |   block latency ${LAT}s   |   expect: BLOCKED / critical"
 hr
 
-c "### TERMINAL 2 — step 4: an allowlisted tool (aws) still works"
-[ -e /usr/bin/aws ] || cp -f "$(command -v curl)" /usr/bin/aws
-y ">>> aws (allowlisted) reads instance-id"
+c "### TERMINAL 2 — step 4: the real AWS CLI (allowlisted) still works"
+y ">>> bash lab/legit_aws.sh"
 B=$(wc -l <"$CG_LOG"); S=$(date +%s)
-printf '   attacker sees: '; /usr/bin/aws -s -m 3 http://169.254.169.254/latest/meta-data/instance-id; echo
-wait_for_alert "$B" >/dev/null
+bash "$HERE/lab/legit_aws.sh" | sed 's/^/   /'
+wait_for_alert "$B" >/dev/null; sleep 0.3
 g "T1 shows:"; tail -n +$((B+1)) "$CG_LOG" | sed 's/^/   /'
 y "expect: ALLOW / info — the legitimate call succeeds"
 hr

@@ -2,8 +2,8 @@
 #
 # CredGuard scripted demo.
 #
-#   sudo ./demo.sh monitor   # detect the SSRF credential theft, attack succeeds
-#   sudo ./demo.sh enforce   # block the SSRF credential theft in real time
+#   sudo bash scripts/demo.sh monitor   # detect the SSRF credential theft, attack succeeds
+#   sudo bash scripts/demo.sh enforce   # block the SSRF credential theft in real time
 #
 # It brings up the lab (mock metadata service + vulnerable app), starts the
 # agent in the chosen mode, fires a harmless request and then a credential
@@ -11,7 +11,7 @@
 #
 set -u
 MODE="${1:-monitor}"
-HERE="$(cd "$(dirname "$0")" && pwd)"
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
 RUN=/tmp/credguard-lab
 mkdir -p "$RUN"
 
@@ -26,6 +26,7 @@ cleanup(){
 trap cleanup EXIT
 
 if [ "$(id -u)" -ne 0 ]; then echo "run with sudo"; exit 1; fi
+if [ -z "${CG_LOCK_HELD:-}" ]; then exec 9>/tmp/credguard.lock; flock -n 9 || { echo "another CredGuard run is in progress - wait for it, or: ./start stop"; exit 1; }; fi
 case "$MODE" in monitor) FLAG="";; enforce) FLAG="--enforce";; *) echo "usage: $0 {monitor|enforce}"; exit 2;; esac
 
 say "lab up: metadata service 169.254.169.254:80 + vulnerable app 127.0.0.1:8080"
@@ -35,7 +36,7 @@ python3 "$HERE/lab/ssrf_app.py"  >"$RUN/app.log"  2>&1 & echo $! >"$RUN/app.pid"
 sleep 1.5
 
 say "starting CredGuard in ${MODE^^} mode"
-stdbuf -oL "$HERE/build/credguard" $FLAG >"$RUN/cg.log" 2>"$RUN/cg.err" & echo $! >"$RUN/cg.pid"
+stdbuf -oL "$HERE/build/credguard" --config "$HERE/config/lab.conf" $FLAG >"$RUN/cg.log" 2>"$RUN/cg.err" & echo $! >"$RUN/cg.pid"
 sleep 2
 cat "$RUN/cg.err"
 
@@ -49,13 +50,8 @@ else
   say "attacker: CREDENTIAL THEFT through the SSRF bug (compromised app, not allowlisted)"
   bash "$HERE/lab/attack.sh" steal; sleep 1.0
 
-  say "legitimate tool: an allowlisted caller (aws) reads instance metadata directly"
-  # Stand in for the AWS CLI with a copy at the allowlisted path (only if absent).
-  MADE_AWS=0
-  if [ ! -e /usr/bin/aws ]; then cp -f "$(command -v curl)" /usr/bin/aws && MADE_AWS=1; fi
-  echo -n "aws -> instance-id: "
-  /usr/bin/aws -s -m 3 http://169.254.169.254/latest/meta-data/instance-id || echo "(blocked)"
-  echo; [ "$MADE_AWS" = 1 ] && rm -f /usr/bin/aws; sleep 1.0
+  say "legitimate tool: the real AWS CLI reads its role credentials from the metadata service"
+  bash "$HERE/lab/legit_aws.sh"; sleep 1.0
 fi
 
 say "CredGuard alerts"
@@ -65,7 +61,7 @@ if [ -s "$RUN/cg.log" ]; then
 else echo "(no alerts captured)"; fi
 
 if [ "$MODE" = enforce ]; then
-  say "result: the SSRF theft was blocked in real time, while the allowlisted 'aws' call still worked"
+  say "result: the SSRF theft was blocked in real time, while the real AWS CLI still got its credentials"
 else
   say "result: the theft succeeded (creds returned), but CredGuard named the exact process and request"
 fi

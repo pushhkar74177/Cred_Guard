@@ -1,3 +1,10 @@
+# build output
 build/
 *.o
 /tmp/
+__pycache__/
+
+# not code: run output, benchmark results, recorded AWS run
+runs/
+results/
+aws/recorded/

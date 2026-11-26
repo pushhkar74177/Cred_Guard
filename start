@@ -1,0 +1,432 @@
+#!/usr/bin/env bash
+#
+# start - the one command that runs the whole CredGuard project.
+#
+#   ./start              EVERYTHING LOCAL, automatic, explained on screen:
+#                        check the machine -> build the C code -> unit tests ->
+#                        start the lab -> 18 attacks in MONITOR then ENFORCE mode
+#                        (what the attacker did, what CredGuard said, PASS/FAIL)
+#                        -> 10 000-request stress test -> summary  (~2 min)
+#   ./start all          the same, then the REAL AWS part: creates a cloud server,
+#                        steals its real credentials, uses them from this laptop,
+#                        proves it with CloudTrail, destroys everything (~25 min)
+#   ./start live         start the lab + CredGuard and leave it running; you type
+#                        the attacks in a 2nd terminal (shown). Ctrl-C stops.
+#   ./start live enforce the same, in blocking mode
+#   ./start aws          only the AWS part          ./start aws-check    is AWS ready? (creates nothing)
+#   ./start aws-destroy  delete the AWS lab         ./start test         quick check, short output
+#
+#   NO AWS CONNECTION (blocked wifi, expired login, no time)? Offline fallback:
+#   ./start all-replay   the full local run for real, then a REPLAY of the recorded
+#                        real AWS run of 17 Nov (no network; marked "replay" everywhere)
+#   ./start aws-replay   only that AWS replay (~40 s, no sudo)
+#   ./start stop         clean up after an interrupted run
+#   ./start help         this text
+#
+# Every run is saved in runs/<date>_<time>_<mode>/: report.md (plain-English
+# report), terminal.txt (the screen), raw alerts and logs. runs/latest = newest.
+# Asks for sudo by itself (eBPF needs root); builds as you, so build/ stays yours.
+# The local part uses only fake credentials; only "all"/"aws" touch AWS.
+set -u
+HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+CMD="${1:-full}"; shift 2>/dev/null || true
+ARG2="${1:-}"
+RUN=/tmp/credguard-lab            # scratch folder shared by the lab scripts
+CG="$HERE/build/credguard"
+CONF="$HERE/config/lab.conf"
+FAKE_CREDS="$RUN/home/labuser/.aws/credentials"   # watched by config/lab.conf
+
+# hidden aliases from earlier versions
+case "$CMD" in
+  demo) CMD=full ;;
+  monitor) CMD=live; ARG2=monitor ;;
+  enforce) CMD=live; ARG2=enforce ;;
+esac
+
+# ------------------------------------------------------------- output --
+if [ -t 1 ]; then
+  B=$'\e[1m'; DIM=$'\e[2m'; R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'; BL=$'\e[34m'
+  M=$'\e[35m'; C=$'\e[36m'; N=$'\e[0m'; COLOR=1
+else B= DIM= R= G= Y= BL= M= C= N=; COLOR=0; fi
+STEPN=0
+step(){ STEPN=$((STEPN+1)); printf '\n%s==> %d. %s%s\n' "$B$C" "$STEPN" "$*" "$N"; }
+ok(){   printf '    %s✔%s %s\n' "$G" "$N" "$*"; }
+warn(){ printf '    %s!%s %s\n' "$Y" "$N" "$*"; }
+die(){  printf '    %s✘ %s%s\n' "$R" "$*" "$N"; exit 1; }
+usage(){ sed -n '3,31p' "$HERE/start" | sed 's/^# \{0,1\}//'; }
+
+case "$CMD" in
+  full|all|all-replay|live|aws|aws-replay|aws-check|aws-destroy|test|stop) ;;
+  help|-h|--help) usage; exit 0 ;;
+  *) usage; exit 2 ;;
+esac
+
+# --------------------------------------- AWS questions (as you, before sudo) --
+# Asked first, so a long run never stops half-way to wait for an answer.
+AWS_FLAGS=""
+if { [ "$CMD" = all ] || [ "$CMD" = aws ]; } && [ "$(id -u)" -ne 0 ]; then
+  bash "$HERE/aws/run.sh" login || exit 1
+  if [ "${AWS_YES:-0}" != 1 ]; then
+    [ -t 0 ] || { echo "not a terminal: set AWS_YES=1 to create the AWS lab without asking"; exit 1; }
+    cat <<EOF
+
+${B}The AWS part creates real resources in your AWS account${N} (one t3.micro server, an IAM
+role, 2 S3 buckets, CloudTrail, a CloudWatch log group), runs the attack for real, then
+${B}destroys everything${N} - also on error or Ctrl-C. Cost: a few US cents. Takes ~25 minutes.
+EOF
+    read -r -p "Type yes to include the AWS part: " a
+    [ "$a" = yes ] || { echo "cancelled - nothing was created"; exit 1; }
+    read -r -p "Also turn on GuardDuty (AWS's own detector, 30-day free trial) to compare? [y/N] " g
+    AWS_YES=1
+    [ "$g" = y ] || [ "$g" = Y ] && GUARDDUTY=1
+  fi
+  AWS_FLAGS="AWS_YES=1 GUARDDUTY=${GUARDDUTY:-0} KEEP=${KEEP:-0} CT_WAIT_MIN=${CT_WAIT_MIN:-20}"
+fi
+
+# --------------------------------------------------------------- root --
+NEEDS_ROOT=1
+case "$CMD" in aws|aws-replay|aws-check|aws-destroy) NEEDS_ROOT=0 ;; esac
+if [ "$NEEDS_ROOT" = 1 ] && [ "$(id -u)" -ne 0 ]; then
+  echo "CredGuard needs root to load its eBPF programs; asking sudo..."
+  exec sudo env $AWS_FLAGS REPLAY_SPEED="${REPLAY_SPEED:-1}" bash "$HERE/start" "$CMD" "$@"
+fi
+cd "$HERE"
+if [ -n "$AWS_FLAGS" ]; then export $AWS_FLAGS; fi
+
+# Run a command as the user who called sudo (build/, AWS login and SSH keys are theirs)
+as_user(){
+  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && [ "$(id -u)" -eq 0 ]; then
+    sudo -H -u "$SUDO_USER" "$@"
+  else "$@"; fi
+}
+
+# ------------------------------------------------------ stop / cleanup --
+stop_pid(){
+  local f="$RUN/$1.pid"
+  [ -f "$f" ] || return 0
+  local p; p="$(cat "$f")"
+  if kill -0 "$p" 2>/dev/null; then
+    kill "$p" 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$p" 2>/dev/null || break; sleep 0.2; done
+    kill -9 "$p" 2>/dev/null
+  fi
+  rm -f "$f"
+}
+# Lab processes left by an interrupted run whose pid files were lost: found by
+# what they are (the lab's own programs; the victim by its fake secret).
+kill_leftovers(){
+  local p cmd
+  for p in $(pgrep -f 'lab/(mock_imds|ssrf_app)\.py|build/credguard( |$)'); do
+    cmd="$(tr '\0' ' ' </proc/"$p"/cmdline 2>/dev/null)"
+    case "$cmd" in *--watchdog*) kill "$p" 2>/dev/null ;; esac
+  done
+  for p in $(pgrep -f 'lab/(mock_imds|ssrf_app)\.py|build/credguard( |$)'); do
+    cmd="$(tr '\0' ' ' </proc/"$p"/cmdline 2>/dev/null)"
+    case "$cmd" in python3*lab/mock_imds.py*|python3*lab/ssrf_app.py*|*build/credguard*) kill "$p" 2>/dev/null ;; esac
+  done
+  for p in $(pgrep -x sleep); do
+    grep -qz '^CG_SECRET=' /proc/"$p"/environ 2>/dev/null && kill "$p" 2>/dev/null
+  done
+}
+lab_down(){
+  # watchdog first, so stopping the agent on purpose raises no alarm
+  for p in wd cg victim app imds imds6 ecs; do stop_pid "$p"; done
+  kill_leftovers
+  ip addr del 169.254.169.254/32 dev lo 2>/dev/null
+  ip addr del 169.254.170.2/32 dev lo 2>/dev/null
+  ip -6 addr del fd00:ec2::254/128 dev lo 2>/dev/null
+  rm -rf "$RUN/home"
+}
+
+case "$CMD" in
+  stop)
+    printf '%s==> Stopping everything left from earlier runs%s\n' "$B$C" "$N"
+    lab_down
+    ok "agent, watchdog, mock services, vulnerable app and lab addresses removed"
+    exit 0 ;;
+  aws-check)   exec bash "$HERE/aws/run.sh" check ;;
+  aws-destroy) exec bash "$HERE/aws/run.sh" destroy ;;
+esac
+
+# Only one run at a time: two runs would share the lab addresses, port 8080 and
+# /tmp/credguard-lab, and stop each other's processes.
+if [ "$NEEDS_ROOT" = 1 ]; then
+  exec 9>/tmp/credguard.lock
+  if ! flock -n 9; then
+    echo "${R}✘ another CredGuard run is in progress (its lab is in use).${N} Wait for it to finish,"
+    echo "  or stop it and everything it started:  ./start stop"
+    exit 1
+  fi
+  export CG_LOCK_HELD=1          # the scripts started below share this lock
+fi
+
+# ------------------------------------------------- run record --
+LABEL="$CMD"; [ "$CMD" = live ] && LABEL="live-${ARG2:-monitor}"
+OUT="$HERE/runs/$(date +%F_%H-%M-%S)_$LABEL"
+mkdir -p "$OUT"
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then chown "$SUDO_USER:" "$HERE/runs" "$OUT"; fi
+exec 3>&1 4>&2                                   # the real screen, for the very end
+exec > >(tee -i "$OUT/terminal.raw") 2>&1        # screen + copy (-i: survives Ctrl-C)
+TEE_PID=$!
+LIVE=0
+T_START=$SECONDS
+{
+  echo "mode: $LABEL"
+  echo "started: $(date '+%F %T %Z')"
+  echo "command: ./start $CMD $ARG2"
+  echo "user: ${SUDO_USER:-$(id -un)}"
+  echo "host: $(hostname)"
+  echo "kernel: $(uname -r) ($(uname -m))"
+  echo "bpf_lsm: $(grep -qw bpf /sys/kernel/security/lsm 2>/dev/null && echo active || echo 'not active') ($(cat /sys/kernel/security/lsm 2>/dev/null))"
+  echo "compiler: $(gcc --version | head -1); $(clang --version | head -1)"
+  echo "git_branch: $(as_user git -C "$HERE" rev-parse --abbrev-ref HEAD 2>/dev/null)"
+  echo "git_commit: $(as_user git -C "$HERE" log -1 --format='%h %s (%cd)' --date=short 2>/dev/null)"
+  echo "git_uncommitted_files: $(as_user git -C "$HERE" status --porcelain 2>/dev/null | wc -l)"
+} >"$OUT/info.txt"
+
+finish(){
+  local rc=$?
+  trap - EXIT INT TERM
+  if [ "$LIVE" = 1 ]; then
+    echo; printf '%s==> Stopping%s\n' "$B$C" "$N"
+    lab_down
+    [ -s "$RUN/cg.err" ] && grep -h "shutting down" "$RUN/cg.err" | sed "s/^\[credguard\] /    agent: /"
+    ok "all stopped and cleaned up"
+    cp "$RUN/cg.log" "$OUT/alerts.json" 2>/dev/null
+    cp "$RUN/wd.log" "$OUT/watchdog.json" 2>/dev/null
+    cp "$RUN/cg.err" "$OUT/agent.txt" 2>/dev/null
+  fi
+  { echo "finished: $(date '+%F %T %Z')"
+    echo "duration: $(( (SECONDS - T_START) / 60 )) min $(( (SECONDS - T_START) % 60 )) s"
+    case $rc in 0) echo "result: completed";; 130) echo "result: stopped with Ctrl-C";; *) echo "result: FAILED (exit $rc)";; esac
+  } >>"$OUT/info.txt"
+  python3 "$HERE/scripts/run_report.py" "$OUT" || echo "    (report could not be written)"
+  # back to the real screen; let tee finish, then keep a colour-free copy
+  exec 1>&3 2>&4
+  for _ in $(seq 1 30); do kill -0 "$TEE_PID" 2>/dev/null || break; sleep 0.1; done
+  sed 's/\x1b\[[0-9;]*m//g' "$OUT/terminal.raw" >"$OUT/terminal.txt" && rm -f "$OUT/terminal.raw"
+  ln -sfn "$(basename "$OUT")" "$HERE/runs/latest"
+  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+    chown -R "$SUDO_USER:" "$OUT"; chown -h "$SUDO_USER:" "$HERE/runs/latest"
+  fi
+  printf '\n%sSaved:%s runs/%s/   (runs/latest points here)\n' "$B" "$N" "$(basename "$OUT")"
+  printf '   %sreport.md%s     what ran and what CredGuard saw, in plain English - open this to show the results\n' "$B" "$N"
+  printf '   terminal.txt  everything that was on the screen;  the other files are listed at the end of report.md\n'
+  exit $rc
+}
+trap finish EXIT
+trap 'exit 130' INT TERM
+
+# ======================================================= the steps =====
+
+check_machine(){
+  step "Checking this machine"
+  [ -r /sys/kernel/btf/vmlinux ] || die "no BTF (/sys/kernel/btf/vmlinux): this kernel cannot run CredGuard"
+  ok "kernel $(uname -r) with BTF type information"
+  if grep -qw bpf /sys/kernel/security/lsm 2>/dev/null; then
+    ok "BPF LSM active (blocking and the file/process hooks are available)"
+  else
+    warn "BPF LSM not active: detection works, blocking falls back to IPv4 only (Documents/02_User_Manual.md, step 2.6)"
+  fi
+  local missing=""
+  for t in clang bpftool gcc make python3 curl ip jq; do command -v "$t" >/dev/null || missing="$missing $t"; done
+  [ -z "$missing" ] || die "missing tools:$missing  ->  sudo bash scripts/setup_deps.sh"
+  ok "tools present: clang, bpftool, gcc, make, python3, curl, ip, jq"
+  command -v aws >/dev/null && ok "AWS CLI present (the legitimate, trusted program in the lab)" \
+                            || warn "AWS CLI not installed: the 'legitimate use' tests will be skipped"
+  if [ -f "$RUN/cg.pid" ] && kill -0 "$(cat "$RUN/cg.pid")" 2>/dev/null; then
+    die "CredGuard is already running from an earlier start (pid $(cat "$RUN/cg.pid")). Stop it first: ./start stop"
+  fi
+}
+
+build(){
+  step "Building the C code (kernel part -> eBPF bytecode, the daemon, the tools)"
+  mkdir -p "$RUN"
+  local stamp="$HERE/build/.kernel-release"
+  if [ ! -s bpf/vmlinux.h ] || [ "$(cat "$stamp" 2>/dev/null)" != "$(uname -r)" ]; then
+    echo "    new kernel for this build -> regenerating bpf/vmlinux.h from it (make vmlinux)"
+    as_user make -s vmlinux >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; die "make vmlinux failed"; }
+  fi
+  if ! as_user make >>"$OUT/build.log" 2>&1; then
+    tail -30 "$OUT/build.log"; die "build failed (full log: $OUT/build.log)"
+  fi
+  as_user sh -c "uname -r > '$stamp'"
+  echo "build: ok" >>"$OUT/info.txt"
+  if grep -qi 'warning' "$OUT/build.log"; then warn "built with warnings (see build.log)"
+  else ok "clang: bpf/credguard.bpf.c -> eBPF bytecode;  gcc: build/credguard, build/imds_bench, build/memread"; fi
+}
+
+unit_tests(){
+  step "Unit tests of the C code (make test)"
+  if as_user make -s test >"$OUT/unit-tests.txt" 2>&1; then
+    sed -n 's/^\(classify\|config\|fileid+json\|correlator\).*/    &/p' "$OUT/unit-tests.txt"
+    ok "ALL UNIT TESTS PASSED"
+  else
+    cat "$OUT/unit-tests.txt"; die "unit tests failed"
+  fi
+  BUILT=1
+}
+
+attack_suite(){   # $1 = narrate 1|0
+  lab_down
+  step "Attack suite: 18 attacks, first in MONITOR mode, then in ENFORCE mode (~1 min)"
+  if [ "$1" = 1 ]; then
+    cat <<EOF
+    ${DIM}For each attack: what the attacker did and saw, what CredGuard reported (verdict,
+    severity, which program, what it touched, and how fast), what was expected, PASS/FAIL.
+    Lab: fake metadata service on 169.254.169.254 (also IPv6 and ECS), a vulnerable web app,
+    a fake credentials file, a fake Kubernetes token and a "victim" program with a fake secret.${N}
+EOF
+    NARRATE=1 FORCE_COLOR=$COLOR SAVE_DIR="$OUT" bash attacks/run_all.sh 2>&1 | grep -v ' Killed '
+  else
+    SAVE_DIR="$OUT" bash attacks/run_all.sh 2>&1 | grep -E '^(PASS|FAIL|RESULT|=)'
+  fi
+  SUITE_RC=${PIPESTATUS[0]}
+  cp results/attack-results.md "$OUT/attack-results.md"
+  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then chown "$SUDO_USER:" results/attack-results.md; fi
+}
+
+stress(){
+  step "Stress test: 10 000 credential thefts as fast as possible - none may be lost"
+  bash scripts/stress.sh 10000 2>&1 | grep -vE '^mode=' | tee "$OUT/stress.txt" | sed 's/^/    /'
+  STRESS_RC=${PIPESTATUS[0]}
+}
+
+aws_part(){
+  step "The REAL AWS part (cloud server, real credentials, CloudTrail) - ~25 min"
+  as_user env AWS_YES="${AWS_YES:-0}" GUARDDUTY="${GUARDDUTY:-0}" KEEP="${KEEP:-0}" CT_WAIT_MIN="${CT_WAIT_MIN:-20}" \
+    bash "$HERE/aws/run.sh" all "$OUT"
+  AWS_RC=$?
+  if [ "$AWS_RC" != 0 ]; then
+    warn "no AWS result this time. To show the recorded real run instead (no network needed):"
+    warn "  ./start aws-replay"
+  fi
+}
+
+aws_replay(){
+  step "The AWS part - REPLAY of the recorded real run (no AWS connection needed)"
+  bash "$HERE/aws/replay.sh" "$OUT"
+  AWS_RC=$?; AWS_REPLAY=1
+}
+
+summary(){
+  step "Summary"
+  local all_ok=1
+  [ "${BUILT:-0}" = 1 ] && ok "build and unit tests: passed"
+  if [ -n "${SUITE_RC:-}" ]; then
+    local r; r="$(grep -o '[0-9]* passed, [0-9]* failed' "$OUT/attack-results.md" | tail -1)"
+    if [ "$SUITE_RC" = 0 ]; then ok "attack suite: $r (18 attacks x 2 modes + restart check)"; else warn "attack suite: $r"; all_ok=0; fi
+  fi
+  if [ -n "${STRESS_RC:-}" ]; then
+    if [ "$STRESS_RC" = 0 ]; then ok "stress test: $(grep -o 'alerts printed: .*' "$OUT/stress.txt"), $(grep -o 'dropped=[0-9]*' "$OUT/stress.txt" | head -1) lost"
+    else warn "stress test FAILED"; all_ok=0; fi
+  fi
+  if [ -n "${AWS_RC:-}" ]; then
+    if [ "$AWS_RC" = 0 ] && [ "${AWS_REPLAY:-0}" = 1 ]; then ok "AWS part (REPLAY of the recorded run of 17 Nov): $(sed -n 's/^correlator_verdict: //p' "$OUT/aws-results.txt" | cut -c1-60)"
+    elif [ "$AWS_RC" = 0 ]; then ok "AWS part: $(sed -n 's/^correlator_verdict: //p' "$OUT/aws-results.txt" | cut -c1-90)"
+    else warn "AWS part did not complete (exit $AWS_RC) - see above; the lab was destroyed unless KEEP=1"; all_ok=0; fi
+  fi
+  echo
+  if [ "$all_ok" = 1 ]; then printf '%sEVERYTHING PASSED%s\n' "$B$G" "$N"; else printf '%sSOMETHING FAILED - see above%s\n' "$B$R" "$N"; fi
+  if [ "$CMD" = full ]; then
+    printf '%sNext:%s ./start live  (try the attacks yourself)   ./start all  (add the real AWS part)\n' "$DIM" "$N"
+  fi
+  [ "$all_ok" = 1 ]
+}
+
+# ------------------------------------------------ live mode (by hand) --
+live(){
+  local MODE="${ARG2:-monitor}"
+  [ "$MODE" = enforce ] || MODE=monitor
+  LIVE=1          # finish() now also stops the lab and saves the alerts
+  step "Starting the lab (everything local, all credentials fake)"
+  lab_down
+  ip addr add 169.254.169.254/32 dev lo 2>/dev/null
+  ip addr add 169.254.170.2/32 dev lo 2>/dev/null
+  ip -6 addr add fd00:ec2::254/128 dev lo nodad 2>/dev/null
+  python3 lab/mock_imds.py                       >"$RUN/imds.log"  2>&1 & echo $! >"$RUN/imds.pid"
+  python3 lab/mock_imds.py --addr fd00:ec2::254  >"$RUN/imds6.log" 2>&1 & echo $! >"$RUN/imds6.pid"
+  python3 lab/mock_imds.py --addr 169.254.170.2  >"$RUN/ecs.log"   2>&1 & echo $! >"$RUN/ecs.pid"
+  python3 lab/ssrf_app.py                        >"$RUN/app.log"   2>&1 & echo $! >"$RUN/app.pid"
+  # a victim process (owned by you) with a fake secret in its environment
+  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && command -v setpriv >/dev/null; then
+    setpriv --reuid="$SUDO_USER" --regid="$(id -g "$SUDO_USER")" --init-groups \
+      env CG_SECRET=fake-db-password-123 sleep infinity </dev/null >/dev/null 2>&1 & echo $! >"$RUN/victim.pid"
+  else
+    env CG_SECRET=fake-db-password-123 sleep infinity </dev/null >/dev/null 2>&1 & echo $! >"$RUN/victim.pid"
+  fi
+  mkdir -p "$(dirname "$FAKE_CREDS")"
+  printf '[default]\naws_access_key_id = AKIAFAKELABKEY000001\naws_secret_access_key = fake/lab/secret\n' >"$FAKE_CREDS"
+  chmod 755 "$RUN" "$RUN/home" "$RUN/home/labuser" "$RUN/home/labuser/.aws"; chmod 644 "$FAKE_CREDS"
+  sleep 1.5
+  for p in imds imds6 ecs app; do
+    kill -0 "$(cat "$RUN/$p.pid")" 2>/dev/null || { cat "$RUN/$p.log"; die "lab service '$p' did not start"; }
+  done
+  ok "fake metadata service   http://169.254.169.254  (IPv6: [fd00:ec2::254])"
+  ok "fake ECS credentials    http://169.254.170.2"
+  ok "vulnerable SSRF app     http://127.0.0.1:8080"
+  ok "victim program          pid $(cat "$RUN/victim.pid") (fake secret in its environment)"
+  ok "fake credentials file   $FAKE_CREDS"
+
+  step "Starting CredGuard in ${MODE^^} mode + watchdog"
+  local flag="--monitor"; [ "$MODE" = enforce ] && flag="--enforce"
+  stdbuf -oL "$CG" --config "$CONF" $flag >"$RUN/cg.log" 2>"$RUN/cg.err" & echo $! >"$RUN/cg.pid"
+  stdbuf -oL "$CG" --watchdog --config "$CONF" --stale 3 >"$RUN/wd.log" 2>"$RUN/wd.err" & echo $! >"$RUN/wd.pid"
+  sleep 2
+  kill -0 "$(cat "$RUN/cg.pid")" 2>/dev/null || { cat "$RUN/cg.err"; die "CredGuard failed to start"; }
+  sed 's/^\[credguard\] /    /' "$RUN/cg.err"
+  ok "agent pid $(cat "$RUN/cg.pid"), watchdog pid $(cat "$RUN/wd.pid")"
+
+  local V; V="$(cat "$RUN/victim.pid")"
+  cat <<EOF
+
+${B}CredGuard is running.${N} Open a ${B}second terminal${N}, cd $HERE, and try:
+
+  ${B}bash lab/attack.sh benign${N}       harmless lookup through the SSRF bug      → ALERT low      (enforce: BLOCKED)
+  ${B}bash lab/attack.sh steal${N}        steal IAM credentials (Capital One move)  → ALERT critical (enforce: BLOCKED)
+  ${B}bash lab/legit_aws.sh${N}           the real AWS CLI (trusted by inode)       → ALLOW info
+  ${B}head $FAKE_CREDS${N}
+                                  read a credentials file                   → ALERT critical
+  ${B}tr '\\0' '\\n' < /proc/$V/environ${N}
+                                  read another program's secrets            → ALERT high
+  ${B}curl -s http://169.254.170.2/v2/credentials/x${N}            ECS task credentials → ALERT critical
+  ${B}sudo ./build/memread ptrace $V${N}    attach to another program's memory  → ALERT high
+  ${B}cp "\$(readlink -f "\$(command -v python3)")" /tmp/aws && /tmp/aws -c 'import urllib.request as u; u.urlopen("http://169.254.169.254/latest/meta-data/iam/security-credentials/x")'${N}
+                                  a fake "aws" (name spoofing)              → ALERT critical (enforce: BLOCKED)
+
+${DIM}Recording in runs/$(basename "$OUT")/ (report.md is written when you press Ctrl-C).${N}
+${B}Live alerts${N} ${DIM}(Ctrl-C stops everything):${N}
+EOF
+  tail -q -n +1 -F "$RUN/cg.log" "$RUN/wd.log" 2>/dev/null | jq --unbuffered -rR '
+    fromjson? | [
+      (.ts[11:23] // ""), .verdict, (.severity // ""), (.event // ""),
+      (.process // "watchdog"), ((.pid // .agent_pid // "-") | tostring),
+      ((.exe // "") + (if .trusted == true then " (trusted)" elif .trusted == false then " (not trusted)" else "" end)),
+      ( if (.http_path // "") != "" then ((.method // "") + " " + .http_path)
+        elif .file then .file
+        elif .signal then ("signal " + .signal)
+        elif .syscall then (.syscall + " on pid " + (.target_pid | tostring))
+        elif .target_pid then ("environ of pid " + (.target_pid | tostring))
+        elif .dest then ("connect " + .dest) else "" end ),
+      (.detail // "") ] | map(. // "" | tostring | gsub("[\u001f\n]"; " ")) | join("\u001f")' |
+  while IFS=$'\x1f' read -r ts verdict sev event proc pid exe what detail; do
+    # fields are joined with \x1f (not tab: read would merge empty tab-separated fields)
+    case "$verdict/$sev" in
+      BLOCKED/*) col="$B$R" ;; TAMPER/*) col="$B$M" ;; ALERT/critical) col="$R" ;;
+      ALERT/high|ALERT/medium) col="$Y" ;; ALERT/low) col="$BL" ;; ALLOW/*) col="$G" ;; *) col="$DIM" ;;
+    esac
+    printf '%s %s%-7s %-8s%s %s pid %s %s%s%s  %s\n' "$ts" "$col" "$verdict" "$sev" "$N" "$proc" "$pid" "$DIM" "$exe" "$N" "$what"
+    printf '             %s%s%s\n' "$DIM" "$detail" "$N"
+  done
+}
+
+# ================================================================ main ===
+case "$CMD" in
+  full)  check_machine; build; unit_tests; attack_suite 1; stress; summary ;;
+  test)  check_machine; build; unit_tests; attack_suite 0; stress; summary ;;
+  all)   check_machine; build; unit_tests; attack_suite 1; stress; aws_part; summary ;;
+  all-replay) check_machine; build; unit_tests; attack_suite 1; stress; aws_replay; summary ;;
+  aws)   aws_part; summary ;;
+  aws-replay) aws_replay; summary ;;
+  live)  check_machine; build; unit_tests; live ;;
+esac

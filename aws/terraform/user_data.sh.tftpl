@@ -1,0 +1,64 @@
+#!/bin/bash
+# CredGuard lab instance - first boot (cloud-init). Log: /var/log/cloud-init-output.log
+# Installs the build tools, the official AWS CLI v2 and CloudWatch agent,
+# enables BPF LSM (needs one reboot). The code itself is copied by deploy.sh.
+set -eux
+export DEBIAN_FRONTEND=noninteractive
+
+# SSH on port 443 as well as 22: university / office networks often block
+# outgoing port 22 but never 443. Done first, so the laptop can connect early.
+# Ubuntu 24.04 starts sshd from ssh.socket; a generator turns these Port lines
+# into the socket's ports (also after the reboot below).
+printf 'Port 22\nPort 443\n' > /etc/ssh/sshd_config.d/10-credguard-ports.conf
+systemctl daemon-reload
+systemctl restart ssh.socket 2>/dev/null || systemctl restart ssh || true
+
+# 2 GB swap: t3.micro has 1 GB RAM, clang on vmlinux.h needs more
+fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+echo '/swapfile none swap sw 0 0' >> /etc/fstab
+
+apt-get update
+apt-get install -y clang llvm libbpf-dev libelf-dev zlib1g-dev make gcc pkg-config \
+    iproute2 curl python3 python3-boto3 gdb unzip rsync jq linux-tools-common
+apt-get install -y "linux-tools-$(uname -r)" || apt-get install -y linux-tools-aws
+# bpftool lives in a kernel-versioned directory; give it a stable name
+ln -sf "$(ls -d /usr/lib/linux-tools/*/bpftool | tail -1)" /usr/local/sbin/bpftool
+
+# EC2 Instance Connect fetches SSH keys from IMDS with curl on every login;
+# this lab uses its own key, so remove it (otherwise: a real false positive).
+apt-get remove -y ec2-instance-connect || true
+
+# Official AWS CLI v2 (a compiled bundle: /usr/local/bin/aws)
+curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o /tmp/awscliv2.zip
+unzip -q /tmp/awscliv2.zip -d /tmp && /tmp/aws/install --update
+
+# CloudWatch agent: ships CredGuard's JSON alerts to CloudWatch Logs
+curl -fsSL https://amazoncloudwatch-agent.s3.amazonaws.com/ubuntu/amd64/latest/amazon-cloudwatch-agent.deb -o /tmp/cwa.deb
+dpkg -i /tmp/cwa.deb
+mkdir -p /var/log/credguard && touch /var/log/credguard/alerts.json
+cat > /opt/aws/amazon-cloudwatch-agent/etc/credguard.json <<'JSON'
+{
+  "agent": { "run_as_user": "root" },
+  "logs": {
+    "force_flush_interval": 1,
+    "logs_collected": { "files": { "collect_list": [ {
+      "file_path": "/var/log/credguard/alerts.json",
+      "log_group_name": "${log_group}",
+      "log_stream_name": "{instance_id}"
+    } ] } }
+  }
+}
+JSON
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 \
+    -c file:/opt/aws/amazon-cloudwatch-agent/etc/credguard.json -s
+
+# BPF LSM: keep the current LSM order, drop "capability" (always on), add bpf
+lsms="$(sed 's/capability,\{0,1\}//' /sys/kernel/security/lsm)"
+if ! echo "$lsms" | grep -qw bpf; then
+  echo "GRUB_CMDLINE_LINUX_DEFAULT=\"\$GRUB_CMDLINE_LINUX_DEFAULT lsm=$lsms,bpf\"" \
+      > /etc/default/grub.d/99-credguard.cfg
+  update-grub
+  touch /var/lib/credguard-ready
+  reboot
+fi
+touch /var/lib/credguard-ready
